@@ -14,6 +14,7 @@ from ...modules.llm.plan_limit import CallTimedOutError, PlanLimitReachedError, 
 from ..governance import DEFAULT_REGIME
 from ..specialists.base import run_specialist
 from ..specialists.contracts import Contribution, WorkOrder
+from ..strategist.state import BudgetExceededError
 
 logger = get_logger(__name__)
 
@@ -319,6 +320,11 @@ async def execute_work_order(
         blocked.specialist = blocked.specialist or work_order.specialist
         logger.warning("Specialist %s paused: %s", work_order.specialist, blocked.status[:300])
         raise
+    except BudgetExceededError:
+        # The study's spending limit, reached inside this step: the run pauses (the runner says so and
+        # Resume with a higher limit goes on); not this specialist's failure.
+        logger.warning("Specialist %s stopped at the study's spending limit", work_order.specialist)
+        raise
     except PlanLimitReachedError as limit:
         # The subscription plan's usage limit: not this specialist's failure. No
         # attempt is counted; the run pauses and Resume runs this work order again.
@@ -471,12 +477,12 @@ async def execute_parallel(
     logger.info("Parallel dispatch: %d specialists", len(work_orders))
     sem = asyncio.Semaphore(get_settings().max_concurrent_specialists)
 
-    async def _one(wo: WorkOrder) -> Contribution | PlanLimitReachedError:
+    async def _one(wo: WorkOrder) -> Contribution | PlanLimitReachedError | BudgetExceededError:
         try:
             return await run_with_attempts(
                 wo, backend, workspace, model, extra_tools, extra_handlers, backend_name, governance, sem=sem
             )
-        except PlanLimitReachedError as limit:
+        except (PlanLimitReachedError, BudgetExceededError) as limit:
             return limit
 
     # A plan's usage limit hit by one specialist does not stop the others: each
@@ -485,6 +491,11 @@ async def execute_parallel(
     # The others usually hit the same limit at their next call, so this costs
     # little, and nothing they finished is thrown away.
     outcomes = await asyncio.gather(*(_one(wo) for wo in work_orders))
+    # The study's spending limit, reached by one of them: the others finished (as at a plan's limit, so
+    # none is still running when the run pauses), then the batch raises it (review of 2026-11-24).
+    budget = [o for o in outcomes if isinstance(o, BudgetExceededError)]
+    if budget:
+        raise max(budget, key=lambda b: b.spent)
     limits = [o for o in outcomes if isinstance(o, PlanLimitReachedError)]
     if limits:
         raise next((x for x in limits if x.resets), limits[0])

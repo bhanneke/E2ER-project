@@ -110,6 +110,11 @@ def run_main(argv: list[str] | None = None) -> int:
 def lit_main(argv: list[str] | None = None) -> int:
     """``e2er-lit``: the literature bridge, for the workspace it is called in."""
     os.environ["E2ER_WORKSPACE"] = str(Path.cwd().resolve())
+    from .core.workspace_guard import guard_ai_step
+
+    refused = guard_ai_step("e2er-lit")
+    if refused is not None:
+        return refused
     from .modules.literature.cli import main
 
     return main(argv)
@@ -123,6 +128,15 @@ def check_tables_main(argv: list[str] | None = None) -> int:
             "e2er-check-tables: takes no arguments (checks table_spec.json in the current workspace)",
             file=sys.stderr,
         )
+        return REFUSED
+    from .core.workspace_guard import guard_ai_step
+
+    refused = guard_ai_step("e2er-check-tables")
+    if refused is not None:
+        return refused
+    own = os.environ.get("E2ER_WORKSPACE")
+    if os.environ.get("E2ER_AI_STEP") and own and Path(own).resolve() != Path.cwd().resolve():
+        print("e2er-check-tables: run it in this step's study folder.", file=sys.stderr)
         return REFUSED
     from .core.renderer.check_tables import main
 

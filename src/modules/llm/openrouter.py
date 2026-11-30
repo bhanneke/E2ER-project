@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import re
 import time
+from contextvars import ContextVar
 from typing import Any
 
 from openai import AsyncOpenAI, AsyncStream
@@ -23,6 +25,9 @@ _loop_keys = itertools.count(1)
 #: What each running loop has used so far, by loop key (recorded if the run is stopped mid-loop).
 _spent: dict[int, TokenUsage] = {}
 _EMPTY_BACKOFF_SECONDS = 5.0
+#: The usage of the answers one call discarded and asked again (empty, failed mid-stream): OpenRouter
+#: bills them. Per task, so the steps that share a backend keep theirs apart (review of 2026-11-24).
+_DISCARDED: ContextVar[list[Any] | None] = ContextVar("e2er_openrouter_discarded", default=None)
 
 #: Models whose providers cache only at explicit ``cache_control`` breakpoints
 #: (OpenRouter's prompt-caching guide, read 2026-10-14). Anthropic takes one
@@ -63,7 +68,10 @@ def _with_system_breakpoint(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 #: A streamed call that sends nothing for this long has stalled (first chunk: the
 #: provider reads the whole prompt first; later chunks: tokens arrive every second).
 _FIRST_CHUNK_SECONDS = 240.0
-_IDLE_SECONDS = 120.0
+# Live test 2026-11-25 (DeepSeek V3.2): answers that had begun went silent for over 120 s and then came,
+# 293 tokens after 135 s: a reasoning model thinks between chunks without sending them. 300 s still ends a
+# provider that truly stopped, and the next try asks the fast providers (``_create``).
+_IDLE_SECONDS = 300.0
 
 
 class _StalledError(Exception):
@@ -76,6 +84,8 @@ async def _collect(stream: Any) -> Any:
 
     text: list[str] = []
     calls: dict[int, dict[str, Any]] = {}
+    remap: dict[int, int] = {}
+    reasoning: list[Any] = []
     finish: str | None = None
     usage: Any = None
     error: Any = None
@@ -99,10 +109,13 @@ async def _collect(stream: Any) -> Any:
             if delta is not None:
                 if getattr(delta, "content", None):
                     text.append(delta.content)
+                details = getattr(delta, "reasoning_details", None)
+                if details is None:
+                    details = (getattr(delta, "model_extra", None) or {}).get("reasoning_details")
+                if isinstance(details, list):
+                    reasoning.extend(details)
                 for tc in getattr(delta, "tool_calls", None) or []:
-                    slot = calls.setdefault(
-                        tc.index if tc.index is not None else len(calls), {"id": "", "name": "", "args": []}
-                    )
+                    slot = calls.setdefault(_slot_of(tc, calls, remap), {"id": "", "name": "", "args": []})
                     if getattr(tc, "id", None):
                         slot["id"] = tc.id
                     fn = getattr(tc, "function", None)
@@ -117,6 +130,9 @@ async def _collect(stream: Any) -> Any:
     if finish == "error":
         # The provider failed mid-answer (OpenRouter sends the error in the stream).
         return SimpleNamespace(choices=[], usage=usage, error=error or "the provider failed mid-answer", model_extra={})
+    if seen_choice and finish is None and (text or calls):
+        # The stream ended without a finish reason: cut off, not a whole answer (review 2026-11-24).
+        raise _StalledError("the stream ended without a finish reason")
     if seen_choice and (text or calls or finish):
         tool_calls = [
             SimpleNamespace(
@@ -126,11 +142,108 @@ async def _collect(stream: Any) -> Any:
             )
             for i, c in sorted(calls.items())
         ]
-        message = SimpleNamespace(content="".join(text) or None, tool_calls=tool_calls or None)
+        message = SimpleNamespace(
+            content="".join(text) or None,
+            tool_calls=tool_calls or None,
+            reasoning_details=_merge_reasoning(reasoning) or None,
+        )
         choices.append(
             SimpleNamespace(finish_reason=finish or ("tool_calls" if tool_calls else "stop"), message=message)
         )
     return SimpleNamespace(choices=choices, usage=usage, error=error, model_extra={})
+
+
+def _slot_of(tc: Any, calls: dict[int, dict[str, Any]], remap: dict[int, int] | None = None) -> int:
+    """Which tool call a streamed fragment belongs to.
+
+    OpenAI-style providers number the calls (``index``). Some send fragments without an index: those
+    continue the call being streamed, unless they carry a new call id. Some number every call 0: a
+    fragment with a new call id opens a new call there too (``remap``: index -> the call it now feeds).
+    """
+    new_id = getattr(tc, "id", None)
+    if getattr(tc, "index", None) is not None:
+        remap = {} if remap is None else remap
+        idx = int(tc.index)
+        slot = remap.get(idx)
+        if slot is None or (new_id and calls.get(slot, {}).get("id") and calls[slot]["id"] != new_id):
+            slot = max(calls, default=-1) + 1
+            remap[idx] = slot
+        return slot
+    if not calls:
+        return 0
+    last = max(calls)
+    if new_id and calls[last]["id"] and calls[last]["id"] != new_id:
+        return last + 1
+    return last
+
+
+def _merge_reasoning(parts: list[Any]) -> list[Any]:
+    """Streamed reasoning fragments as whole blocks, one per (index, type): their text and summary joined,
+    the other fields (signature, data, id, format) as last sent. A provider streams one thinking block as
+    many fragments, and only the whole block, with its signature, is valid to send back."""
+    merged: dict[tuple[Any, Any], dict[str, Any]] = {}
+    out: list[Any] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            out.append(part)
+            continue
+        key = (part.get("index", 0), part.get("type"))
+        block = merged.get(key)
+        if block is None:
+            block = merged[key] = dict(part)
+            out.append(block)
+            continue
+        for k, v in part.items():
+            if k in ("text", "summary") and isinstance(v, str):
+                block[k] = (block.get(k) or "") + v
+            elif v is not None:
+                block[k] = v
+    return out
+
+
+def _reasoning_of(msg: Any) -> Any:
+    """The reasoning blocks of an answer (OpenRouter's ``reasoning_details``), to send back unchanged."""
+    details = getattr(msg, "reasoning_details", None)
+    if details is None:
+        details = (getattr(msg, "model_extra", None) or {}).get("reasoning_details")
+    return details if isinstance(details, list) and details else None
+
+
+#: How an answer the model's providers never sent is reported (``_create``).
+STALLED_PREFIX = "OpenRouter returned no answer after"
+#: The smallest output limit worth asking for when the credit left covers no more (a step writes files).
+_MIN_OUTPUT_TOKENS = 2048
+
+
+def _affordable(error: str) -> int | None:
+    """The output tokens OpenRouter's 402 says the credit left can pay for ("can only afford N"), or None."""
+    m = re.search(r"can only afford (\d+)", error)
+    return int(m.group(1)) - 64 if m else None
+
+
+#: The context a model needs for a study's steps (the system prompt, skills and the step's files).
+MIN_CONTEXT_TOKENS = 64_000
+
+
+async def _key_info(api_key: str) -> dict[str, Any] | str | None:
+    """OpenRouter's answer about the key: its data, ``"rejected"`` (401), or None (offline, no answer)."""
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.get(f"{_OPENROUTER_BASE}/key", headers={"Authorization": f"Bearer {api_key}"})
+    except Exception as e:  # noqa: BLE001 — offline: the calls will tell
+        logger.info("OpenRouter key check not possible (%s)", type(e).__name__)
+        return None
+    if resp.status_code == 401:
+        return "rejected"
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json().get("data")
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _int(v: Any) -> int:
@@ -168,6 +281,9 @@ class OpenRouterBackend(LLMBackend):
     stops at ``openrouter_attempt_token_budget`` input tokens.
     """
 
+    #: Billed per call: the study's spending limit applies to every call (strategist/engine.py).
+    bills_per_call = True
+
     def __init__(self, model: str | None = None) -> None:
         settings = get_settings()
         if not settings.openrouter_api_key:
@@ -189,6 +305,87 @@ class OpenRouterBackend(LLMBackend):
         from .openrouter_models import load_models
 
         load_models()
+
+    async def _raise_if_stalled(self, result: Any, paper_id: str | None, specialist: str | None) -> None:
+        """Pause the run when the model's providers stopped answering, even the fast ones: a new attempt from the
+        start would cost the step's whole conversation again and meet the same providers (live test 2026-11-25:
+        three attempts of about 530,000 tokens each, then the study failed)."""
+        error = str(getattr(result, "error", "") or "")
+        if getattr(result, "success", True) or not error.startswith(STALLED_PREFIX):
+            return
+        from ..tracking.usage import record_cancelled_loop
+        from .plan_limit import CallTimedOutError
+
+        await record_cancelled_loop(paper_id, specialist, "openrouter", self._model, getattr(result, "usage", None))
+        status = (
+            f"Paused: OpenRouter's providers of {self._model} stopped answering ({error.split(': ', 1)[-1]}), "
+            "the fastest ones too. Nothing is lost: press Resume to try this step again, now or later, or choose "
+            "another model (OPENROUTER_MODEL)."
+        )
+        raise CallTimedOutError("openrouter", error, status, specialist=specialist)
+
+    async def preflight(self) -> None:
+        """Before a run's first step: stop when the key, the model or its limits cannot run a study.
+
+        Checks the key with OpenRouter (``/api/v1/key``: accepted, its own spending limit not used up; the
+        account's credit shows at the first call, which pauses the run when it is empty), and in OpenRouter's model
+        list that the model exists, can call tools, and has room for a study's prompts; lowers the output
+        limit per call to what the model allows. Offline or when OpenRouter does not answer, the run goes
+        on and the calls report what is wrong. Raises :class:`BackendSetupError` (the run pauses).
+        """
+        from .openrouter_models import find_model
+        from .plan_limit import SETUP_TAIL, BackendSetupError
+
+        def stop(status: str, message: str = "") -> BackendSetupError:
+            logger.error("OpenRouter check before the run: %s", status)
+            return BackendSetupError("openrouter", message or status, f"Stopped before the first step: {status}")
+
+        key = await _key_info(self._client.api_key)
+        if key == "rejected":
+            raise stop(
+                "OpenRouter does not accept the key (401). Check OPENROUTER_API_KEY in the settings. " + SETUP_TAIL
+            )
+        if isinstance(key, dict):
+            remaining = key.get("limit_remaining")
+            if isinstance(remaining, (int, float)) and remaining <= 0:
+                from .plan_limit import detect_billing
+
+                limit = detect_billing("openrouter", "key limit exceeded (OpenRouter /key: limit_remaining 0)")
+                if limit is not None:
+                    raise limit
+        model = await asyncio.to_thread(find_model, self._model, network=True)
+        if model is None:
+            logger.warning(
+                "OpenRouter check: %s is not in OpenRouter's model list (offline?); the calls will tell", self._model
+            )
+            return
+        if not model.tools:
+            raise stop(
+                f"{self._model} cannot call tools on OpenRouter, and every step of a study needs them. Choose a "
+                "model that can (the setup page lists them) and set OPENROUTER_MODEL. " + SETUP_TAIL
+            )
+        if model.context_length and model.context_length < MIN_CONTEXT_TOKENS:
+            raise stop(
+                f"{self._model} reads at most {model.context_length:,} tokens at once, and a study's steps need "
+                f"{MIN_CONTEXT_TOKENS:,}. Choose a model with a longer context and set OPENROUTER_MODEL. " + SETUP_TAIL
+            )
+        cap = model.max_completion_tokens or 0
+        if model.context_length:
+            cap = min(cap or model.context_length, model.context_length // 2)
+        if cap and self._max_tokens > cap:
+            logger.info(
+                "OpenRouter: %s writes at most %d tokens per call; using that instead of %d",
+                self._model,
+                cap,
+                self._max_tokens,
+            )
+            self._max_tokens = cap
+        logger.info(
+            "OpenRouter check passed: %s (tools, %s tokens of context, %d output tokens per call)",
+            self._model,
+            f"{model.context_length:,}",
+            self._max_tokens,
+        )
 
     def _provider_preference(self) -> dict[str, Any]:
         """OpenRouter's ``provider`` field for each call.
@@ -220,15 +417,29 @@ class OpenRouterBackend(LLMBackend):
             except _StalledError as e:
                 last = str(e)
                 logger.warning("OpenRouter turn %d: %s, attempt %d", turn, last, attempt + 1)
+                # A stall is no error to OpenRouter, so it does not fall back by itself: ask the model's fast
+                # providers from now on, for the rest of the run (live test 2026-11-25: the cheapest DeepSeek
+                # provider sent nothing for 120 s, three times on the same call).
+                if self._provider_sort != "throughput":
+                    logger.warning("OpenRouter: %s stalled; asking its fastest providers from now on", self._model)
+                    self._provider_sort = "throughput"
+                extra = dict(create_kwargs.get("extra_body") or {})
+                extra["provider"] = self._provider_preference()
+                create_kwargs = {**create_kwargs, "extra_body": extra}
                 continue
             if response.choices:
                 return response
+            wasted = _DISCARDED.get()
+            if wasted is not None and getattr(response, "usage", None) is not None:
+                wasted.append(response)
             err = getattr(response, "error", None) or (getattr(response, "model_extra", None) or {}).get("error")
+            if isinstance(err, dict):
+                err = err.get("message") or err
             last = str(err or "no choices in the response")
             logger.warning("OpenRouter turn %d: empty response (%s), attempt %d", turn, last, attempt + 1)
             if attempt < _EMPTY_RETRIES:
                 await asyncio.sleep(_EMPTY_BACKOFF_SECONDS * (attempt + 1))
-        raise RuntimeError(f"OpenRouter returned no answer after {_EMPTY_RETRIES + 1} attempts: {last}")
+        raise RuntimeError(f"{STALLED_PREFIX} {_EMPTY_RETRIES + 1} attempts: {last}")
 
     async def _complete(self, create_kwargs: dict[str, Any]) -> Any:
         """The call, streamed, so a provider that stops sending is noticed.
@@ -327,6 +538,7 @@ class OpenRouterBackend(LLMBackend):
             result = await self._tool_loop(system, messages, tools, tool_handler, max_turns, paper_id, loop_key)
             # No credits, or the key's spending limit: the run pauses (like a plan's limit) instead of failing.
             await raise_if_billing("openrouter", self._model, result, paper_id, specialist)
+            await self._raise_if_stalled(result, paper_id, specialist)
             return result
         except asyncio.CancelledError:
             # A stopped run: the runner never records this loop's usage, but it was billed.
@@ -378,6 +590,12 @@ class OpenRouterBackend(LLMBackend):
 
         oai_tools = self._convert_tools(tools)
         msgs: list[dict[str, Any]] = [{"role": "system", "content": system}, *messages]
+        # The step's time limit, as the CLI backends have it (template, step, else SPECIALIST_TIMEOUT).
+        from .cli_support import effective_timeout
+
+        time_limit = effective_timeout(int(getattr(settings, "specialist_timeout", 3600) or 3600))
+        max_tokens = self._max_tokens
+        lowered = False
 
         for turn in range(max_turns):
             over, spent, cap = await loop_over_budget(paper_id, loop_key, usage.cost_usd or 0.0)
@@ -386,6 +604,13 @@ class OpenRouterBackend(LLMBackend):
                     "OpenRouter turn %d: spending limit reached ($%.2f of $%.2f); stopping", turn, spent, cap
                 )
                 return _result(False, "", f"spending limit reached: ${spent:.2f} of ${cap:.2f}", "budget")
+            if time_limit and time.monotonic() - start > time_limit:
+                logger.warning(
+                    "OpenRouter turn %d: the step's time limit (%d s) is used up; stopping", turn, time_limit
+                )
+                return _result(
+                    False, "", f"the step ran into its time limit {time_limit}s after {turns} calls", "timeout"
+                )
             sent = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens
             if token_budget and sent >= token_budget:
                 logger.warning(
@@ -417,7 +642,7 @@ class OpenRouterBackend(LLMBackend):
                 create_kwargs: dict[str, Any] = {
                     "model": self._model,
                     "messages": request_msgs,
-                    "max_tokens": self._max_tokens,
+                    "max_tokens": max_tokens,
                 }
                 if oai_tools:
                     create_kwargs["tools"] = oai_tools
@@ -429,7 +654,15 @@ class OpenRouterBackend(LLMBackend):
                     extra["cache_control"] = {"type": "ephemeral"}
                 create_kwargs["extra_body"] = extra
                 turns += 1
-                response = await self._create(create_kwargs, turn)
+                discarded: list[Any] = []
+                discard_token = _DISCARDED.set(discarded)
+                try:
+                    response = await self._create(create_kwargs, turn)
+                finally:
+                    _DISCARDED.reset(discard_token)
+                    for lost in discarded:
+                        usage = usage + self._usage_of(lost)
+                    _spent[loop_key] = usage
                 logger.info(
                     "OpenRouter turn %d: response in %.1fs (finish=%s)",
                     turn,
@@ -437,6 +670,13 @@ class OpenRouterBackend(LLMBackend):
                     response.choices[0].finish_reason if response.choices else "?",
                 )
             except Exception as e:
+                afford = _affordable(str(e))
+                if afford and not lowered and _MIN_OUTPUT_TOKENS <= afford < max_tokens:
+                    # "This request requires more credits, or fewer max_tokens ... can only afford N": the
+                    # credit left covers a shorter answer. Ask for that once, instead of pausing the run.
+                    logger.warning("OpenRouter turn %d: credit covers %d output tokens; asking for that", turn, afford)
+                    max_tokens, lowered = afford, True
+                    continue
                 logger.error("OpenRouter error on turn %d: %s", turn, e)
                 return _result(False, "", str(e), "end_turn")
 
@@ -461,46 +701,61 @@ class OpenRouterBackend(LLMBackend):
             # Looping is futile — the model will hit the same wall again. Return
             # an error so the runner can fail this specialist and either retry
             # at the orchestration level or surface a clear cap error.
+            if finish_reason == "length" and lowered:
+                # The output limit came down to what the credit pays for, and the answer needs more: a
+                # refusal for money after all, so the run pauses at the billing limit (review 2026-11-24).
+                return _result(
+                    False,
+                    msg.content or "",
+                    f"OpenRouter: the credit left can only afford {max_tokens} output tokens per call, "
+                    "too few for this step; error code: 402",
+                    "end_turn",
+                )
             if finish_reason == "length":
                 logger.warning(
                     "OpenRouter turn %d: hit max_tokens=%d (finish=length). Bailing out to avoid infinite loop.",
                     turn,
-                    self._max_tokens,
+                    max_tokens,
                 )
                 return _result(
                     False,
                     msg.content or "",
                     (
-                        f"max_tokens={self._max_tokens} too low — model output truncated. "
+                        f"max_tokens={max_tokens} too low — model output truncated. "
                         "Increase max_tokens_per_call in settings."
                     ),
                     "length",
                 )
 
-            if finish_reason == "stop" or (finish_reason != "tool_calls" and not msg.tool_calls):
+            # The calls decide, not the finish reason: some providers report "stop" with tool calls.
+            if not msg.tool_calls:
                 return _result(True, msg.content or "", None, "end_turn")
 
             # Execute tool calls
-            msgs.append(
-                {
-                    "role": "assistant",
-                    # Coerce None → "" : when the model returns only tool calls,
-                    # content is None, and some OpenAI-compatible servers reject
-                    # an assistant message with content=null + tool_calls.
-                    "content": msg.content or "",
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments,
-                            },
-                        }
-                        for tc in (msg.tool_calls or [])
-                    ],
-                }
-            )
+            assistant: dict[str, Any] = {
+                "role": "assistant",
+                # Coerce None → "" : when the model returns only tool calls,
+                # content is None, and some OpenAI-compatible servers reject
+                # an assistant message with content=null + tool_calls.
+                "content": msg.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        },
+                    }
+                    for tc in (msg.tool_calls or [])
+                ],
+            }
+            details = _reasoning_of(msg)
+            if details:
+                # Reasoning models (Gemini 3, o-series, Claude with thinking) need their reasoning back
+                # with the tool results, or the next turn loses it or is refused.
+                assistant["reasoning_details"] = details
+            msgs.append(assistant)
 
             for tc in msg.tool_calls or []:
                 tool_calls_made += 1

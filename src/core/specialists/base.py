@@ -151,6 +151,26 @@ async def run_specialist(
 
     file_handler = FileToolHandler(workspace)
     handlers: list[ToolHandler] = list(extra_handlers or []) + [file_handler]
+
+    # A model reached through an API has no shell: the e2er commands its instructions name are tools
+    # of the same name (modules/llm/command_tools.py), for the specialists Claude Code lets run them.
+    from ...modules.llm.command_tools import (
+        API_BACKENDS,
+        COMMANDS_NOTE,
+        CommandToolHandler,
+        command_tools_for,
+        for_api_backend,
+    )
+
+    if backend_name in API_BACKENDS:
+        command_tools = command_tools_for(specialist)
+        tools.extend(command_tools)
+        handlers.insert(
+            0,
+            CommandToolHandler(workspace, {t["name"] for t in command_tools}, paper_id=paper_id, specialist=specialist),
+        )
+        system = f"{for_api_backend(system)}\n\n{COMMANDS_NOTE}"
+        user_prompt = for_api_backend(user_prompt)
     handler = CompositeToolHandler(handlers)
 
     messages = [{"role": "user", "content": user_prompt}]
@@ -1168,6 +1188,10 @@ def _sandbox_blocked(specialist: str, backend_name: str, error: str, diagnostic:
     return SandboxBlockedError(backend_name, error, status, specialist=specialist)
 
 
+#: The setting that holds a backend's time limit per call (seconds).
+_TIMEOUT_SETTING = {"claude_code": "CLAUDE_CODE_TIMEOUT", "codex": "CODEX_TIMEOUT", "gemini": "GEMINI_TIMEOUT"}
+
+
 def _timed_out(specialist: str, backend_name: str, error: str, seconds: float) -> Exception:
     """The pause for a call that ran into its time limit, with the sentence the researcher reads."""
     import re as _re
@@ -1179,9 +1203,11 @@ def _timed_out(specialist: str, backend_name: str, error: str, seconds: float) -
     limit = int(m.group(1)) if m else int(seconds)
     minutes = max(1, round(limit / 60))
     who = labels.specialist(specialist)
+    setting = _TIMEOUT_SETTING.get(backend_name, "SPECIALIST_TIMEOUT")
     status = (
-        f"Paused: one call ran into its time limit ({minutes} minutes, {limit:,} s) and was stopped ({who}). "
+        f"Paused: one {'step' if backend_name in ('openrouter', 'anthropic') else 'call'} ran into its time limit "
+        f"({minutes} minutes, {limit:,} s) and was stopped ({who}). "
         "The files it wrote are kept. Press Resume to give it a new attempt; to allow more time, set "
-        f"[timeouts] {specialist} = <minutes> in the template (or CLAUDE_CODE_TIMEOUT / CODEX_TIMEOUT in .env)."
+        f"[timeouts] {specialist} = <minutes> in the template (or {setting} in .env)."
     )
     return CallTimedOutError(backend_name, error, status, specialist=specialist)
