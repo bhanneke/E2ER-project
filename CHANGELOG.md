@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-11-30
+
 ### Added
 
 - **OpenRouter and the Anthropic API get e2er's commands as tools.** A model reached through an API has no shell, so `e2er-run`, `e2er-data`, `e2er-lit`, `e2er-check-tables` and `e2er-fieldmap`, which the specialists' instructions name, were out of its reach: a script writer could not run its script before handing it in, and the first run came after the step, where a bug cost a whole new attempt. Each command is now a tool of the same name for the specialists Claude Code lets run it (`modules/llm/command_tools.py`); a call runs the command's own code in the study's folder, so `e2er-run` keeps its sandbox, time limit and script log. The instructions drop "(via Bash)" for these backends and say how a command is called. docs/BACKENDS.md has a section on the two backends.
@@ -4132,7 +4134,8 @@ which were tied to internal infrastructure.
 - Audit bundle export (`.tar.gz`) includes `usage.json` with full cost
   breakdown.
 
-[Unreleased]: https://github.com/bhanneke/E2ER-project/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/bhanneke/E2ER-project/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/bhanneke/E2ER-project/releases/tag/v0.23.0
 [0.22.0]: https://github.com/bhanneke/E2ER-project/releases/tag/v0.22.0
 [0.21.0]: https://github.com/bhanneke/E2ER-project/releases/tag/v0.21.0
 [0.20.1]: https://github.com/bhanneke/E2ER-project/releases/tag/v0.20.1
