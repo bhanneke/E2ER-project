@@ -70,13 +70,23 @@ def _guard_network() -> None:
     socket.socket.connect = connect  # type: ignore[method-assign]
 
 
+#: Backends that stay real under the replay (comma-separated names): a story about a backend itself runs it against a
+#: local stand-in (E2E-31: OpenRouter at E2ER_OPENROUTER_BASE); the network guard still allows only this computer.
+ENV_REAL_BACKENDS = "E2ER_REPLAY_REAL_BACKENDS"
+
+
 def _patch_backend() -> None:
     from src.modules.llm import registry
 
     from .backend import ReplayBackend
 
+    real_get = registry.get_backend
+    real = {n.strip() for n in os.environ.get(ENV_REAL_BACKENDS, "").split(",") if n.strip()}
+
     def get_backend(settings: Any, name: str | None = None, model: str | None = None) -> Any:
         backend = name or settings.llm_backend
+        if backend in real:
+            return real_get(settings, name=name, **({"model": model} if model else {}))
         return ReplayBackend(backend=backend, model=model or settings.default_model_for(backend))
 
     registry.get_backend = get_backend  # type: ignore[assignment]

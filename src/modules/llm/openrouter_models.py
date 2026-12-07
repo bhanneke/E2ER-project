@@ -17,6 +17,7 @@ empty and callers fall back to the fixed table.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from dataclasses import asdict, dataclass
@@ -29,6 +30,19 @@ from ...logging_config import get_logger
 logger = get_logger(__name__)
 
 MODELS_URL = "https://openrouter.ai/api/v1/models"
+#: OpenRouter's API, unless E2ER_OPENROUTER_BASE names a stand-in (the end-to-end stories run against a local
+#: fake OpenRouter; nothing else should set it). With a stand-in no model list is cached.
+DEFAULT_API_BASE = "https://openrouter.ai/api/v1"
+
+
+def api_base() -> str:
+    return (os.environ.get("E2ER_OPENROUTER_BASE") or DEFAULT_API_BASE).rstrip("/")
+
+
+def _stand_in() -> bool:
+    return bool(os.environ.get("E2ER_OPENROUTER_BASE"))
+
+
 #: A cached list older than this is fetched again (a stale copy is still used when offline).
 _REFRESH_SECONDS = 24 * 3600
 _TIMEOUT_SECONDS = 10.0
@@ -145,7 +159,7 @@ def _get_json(url: str) -> Any:
 
 
 def _fetch() -> dict[str, OpenRouterModel] | None:
-    payload = _get_json(MODELS_URL)
+    payload = _get_json(f"{api_base()}/models")
     if not isinstance(payload, dict):
         return None
     return parse_models(payload) or None
@@ -157,6 +171,9 @@ def load_models(*, refresh: bool = False, network: bool = True) -> dict[str, Ope
     ``network=False`` never fetches (for pricing a call in the middle of a run).
     """
     global _memory
+    if _stand_in():
+        fetched = _fetch() if network else None
+        return fetched or {}
     if _memory is not None and not refresh:
         return _memory
     cached = _read_cache()
@@ -253,6 +270,9 @@ def provider_order(model: str) -> list[str]:
     Read from OpenRouter's public endpoint list, kept for a day under
     ``~/.e2er/cache/openrouter-endpoints/``.
     """
+    if _stand_in():
+        payload = _get_json(f"{api_base()}/models/{model}/endpoints")
+        return parse_endpoints(payload) if isinstance(payload, dict) else []
     if model in _endpoint_memory:
         return _endpoint_memory[model]
     path = cache_file().parent / "openrouter-endpoints" / (re.sub(r"[^A-Za-z0-9._-]", "_", model) + ".json")
@@ -267,7 +287,7 @@ def provider_order(model: str) -> list[str]:
     except Exception:  # noqa: BLE001 — no cache yet
         pass
     if order is None:
-        payload = _get_json(f"https://openrouter.ai/api/v1/models/{model}/endpoints")
+        payload = _get_json(f"{api_base()}/models/{model}/endpoints")
         if isinstance(payload, dict):
             order = parse_endpoints(payload)
             try:

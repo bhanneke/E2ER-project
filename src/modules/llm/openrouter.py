@@ -16,6 +16,7 @@ from ...config import get_settings
 from ...logging_config import get_logger
 from .base import LLMBackend, TokenUsage, ToolHandler, ToolLoopResult
 from .history import cap_tool_result, compact_history, for_request
+from .openrouter_models import api_base
 
 logger = get_logger(__name__)
 
@@ -231,7 +232,7 @@ async def _key_info(api_key: str) -> dict[str, Any] | str | None:
 
     try:
         async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.get(f"{_OPENROUTER_BASE}/key", headers={"Authorization": f"Bearer {api_key}"})
+            resp = await client.get(f"{api_base()}/key", headers={"Authorization": f"Bearer {api_key}"})
     except Exception as e:  # noqa: BLE001 — offline: the calls will tell
         logger.info("OpenRouter key check not possible (%s)", type(e).__name__)
         return None
@@ -290,7 +291,7 @@ class OpenRouterBackend(LLMBackend):
             raise ValueError("OPENROUTER_API_KEY is not set")
         self._client = AsyncOpenAI(
             api_key=settings.openrouter_api_key,
-            base_url=_OPENROUTER_BASE,
+            base_url=api_base(),
             default_headers={
                 "HTTP-Referer": "https://github.com/bhanneke/E2ER-project",
                 "X-Title": "e2er Research Pipeline",
