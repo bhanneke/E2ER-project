@@ -266,6 +266,16 @@ def client_factory(base: str) -> Any:
 
 #: The only hosts the token goes to (over https): Zenodo and its sandbox.
 TOKEN_HOSTS = frozenset({"zenodo.org", "sandbox.zenodo.org"})
+#: A stand-in for Zenodo that may get the token too: set only by tests/replay/harness.py, inside its own process
+#: (the end-to-end stories' fake Zenodo on this computer). No setting or environment variable reaches it.
+_STAND_IN: str | None = None
+
+
+def _is_stand_in(scheme: str, netloc: str) -> bool:
+    if not _STAND_IN:
+        return False
+    s = urlsplit(_STAND_IN)
+    return (scheme, netloc) == (s.scheme, s.netloc)
 
 
 class Zenodo:
@@ -278,7 +288,9 @@ class Zenodo:
 
     def __init__(self, token: str, *, base: str = ZENODO_URL, client: Any = None) -> None:
         parts = urlsplit(base)
-        if parts.scheme != "https" or (parts.hostname or "").lower() not in TOKEN_HOSTS:
+        if not _is_stand_in(parts.scheme, parts.netloc) and (
+            parts.scheme != "https" or (parts.hostname or "").lower() not in TOKEN_HOSTS
+        ):
             raise ZenodoError(f"refusing to send the Zenodo token to {base}: only https://zenodo.org or its sandbox")
         self.base = base
         self._host = (parts.hostname or "").lower()
@@ -291,6 +303,8 @@ class Zenodo:
         if not parts.scheme and not parts.netloc:
             if not str(link).startswith("/"):
                 raise ZenodoError(f"Zenodo answered with a link that is not a path: {str(link)[:120]}")
+            return str(link)
+        if _is_stand_in(parts.scheme, parts.netloc) and _is_stand_in(*urlsplit(self.base)[:2]):
             return str(link)
         if parts.scheme != "https" or (parts.hostname or "").lower() != self._host or parts.port not in (None, 443):
             raise ZenodoError(

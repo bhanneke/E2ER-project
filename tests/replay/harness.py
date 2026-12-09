@@ -97,6 +97,7 @@ def _patch_zenodo(base: str) -> None:
     from src.modules.data import zenodo as records
 
     base = base.rstrip("/")
+    deposit._STAND_IN = base  # the fake Zenodo may get the (fake) token; zenodo.org stays the only other host
     deposit.ZENODO_URL = base
     deposit.ZENODO_SANDBOX_URL = base + "/sandbox"
     try:

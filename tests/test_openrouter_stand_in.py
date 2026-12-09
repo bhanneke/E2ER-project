@@ -57,3 +57,17 @@ def test_the_replay_keeps_a_named_backend_real(monkeypatch):
     settings = SimpleNamespace(llm_backend="openrouter", default_model_for=lambda b: "m")
     assert registry.get_backend(settings, name="openrouter") == "real" and made == ["openrouter"]
     assert isinstance(registry.get_backend(settings, name="claude_code"), ReplayBackend)
+
+
+def test_only_the_harness_stand_in_may_get_the_zenodo_token(monkeypatch):
+    from src.core import zenodo
+
+    with pytest.raises(zenodo.ZenodoError):
+        zenodo.Zenodo("t", base="http://127.0.0.1:8832")
+    monkeypatch.setattr(zenodo, "_STAND_IN", "http://127.0.0.1:8832")
+    z = zenodo.Zenodo("t", base="http://127.0.0.1:8832/")
+    assert z._url("http://127.0.0.1:8832/api/files/b") == "http://127.0.0.1:8832/api/files/b"
+    with pytest.raises(zenodo.ZenodoError):
+        z._url("http://127.0.0.1:9999/elsewhere")  # another port is another host
+    with pytest.raises(zenodo.ZenodoError):
+        zenodo.Zenodo("t", base="http://evil.example")
